@@ -1,144 +1,144 @@
-# Démo sur `demo.atlaslearning.ae`
+# Demo on `demo.atlaslearning.ae`
 
-Ce dossier contient **tout ce qui n'existe que pour la démo commerciale**. Le produit
-(`src/`, `scripts/`, `web/`, `deploy/prod/`) n'en dépend pas, et l'image de production ne
-le contient pas.
+This folder contains **everything that exists only for the sales demo**. The product
+(`src/`, `scripts/`, `web/`, `deploy/prod/`) does not depend on it, and the production image does
+not include it.
 
-| Fichier | Rôle |
+| File | Role |
 |---|---|
-| `seed_demo_school.py` | L'école de démo : 3 classes, 75 élèves, 6 semaines d'historique rejouées à travers le moteur |
-| `provision_demo.py` | Active la banque d'items (`--bank-only`) ; sans option, crée un petit tenant de test |
-| `login.py` | `POST /demo/login` — connexion par mot de passe partagé, branchée par l'API si ce dossier est présent |
-| `deploy/` | La stack Docker de démo (un sous-domaine, sans Keycloak) |
+| `seed_demo_school.py` | The demo school: 3 classes, 75 students, 6 weeks of history replayed through the engine |
+| `provision_demo.py` | Activates the item bank (`--bank-only`); with no option, creates a small test tenant |
+| `login.py` | `POST /demo/login` — shared-password login, wired in by the API if this folder is present |
+| `deploy/` | The demo Docker stack (one subdomain, no Keycloak) |
 
-En local : `make demo-reset` depuis la racine du dépôt. Le reste de ce document décrit la mise en
-ligne.
+Locally: `make demo-reset` from the repository root. The rest of this document covers putting it
+online.
 
-Stack minimale pour les rendez-vous écoles : Caddy (TLS auto) → Next.js + FastAPI →
-Postgres. **Ni Keycloak ni sa base** — la démo se connecte par mot de passe partagé, le SSO
-réel étant hors périmètre.
+Minimal stack for school meetings: Caddy (automatic TLS) → Next.js + FastAPI →
+Postgres. **No Keycloak and no Keycloak database** — the demo logs in with a shared password, real
+SSO being out of scope.
 
 ```
-Caddy :443  ─┬─ /api/*  → backend:8000   (préfixe retiré)
+Caddy :443  ─┬─ /api/*  → backend:8000   (prefix stripped)
              └─ /*      → frontend:3000
                           app-db (Postgres)
 ```
 
-## La landing page n'est pas touchée
+## The landing page is not touched
 
-`atlaslearning.ae` et `www.` sont servis par Netlify et le restent. On n'ajoute **qu'un
-enregistrement A** pour `demo.`, et Caddy ne demande un certificat que pour ce
-sous-domaine — d'où l'absence de `includeSubDomains` sur le HSTS : depuis un sous-domaine,
-cette directive engagerait tout le domaine, Netlify compris.
+`atlaslearning.ae` and `www.` are served by Netlify and stay that way. You add **only one
+A record** for `demo.`, and Caddy only requests a certificate for that
+subdomain — hence no `includeSubDomains` on HSTS: from a subdomain,
+that directive would commit the whole domain, Netlify included.
 
-## 1. DNS (chez le registrar du domaine)
+## 1. DNS (at the domain registrar)
 
-Un seul enregistrement à ajouter :
+Only one record to add:
 
-| Type | Nom    | Valeur             | TTL |
+| Type | Name   | Value              | TTL |
 |------|--------|--------------------|-----|
-| A    | `demo` | `<IP de la VM>`    | 3600 |
+| A    | `demo` | `<VM IP>`          | 3600 |
 
-Ne touche à aucune autre ligne. Vérifier la propagation avant de déployer :
+Don't touch any other line. Check propagation before deploying:
 
 ```bash
-dig +short demo.atlaslearning.ae      # doit renvoyer l'IP de la VM
+dig +short demo.atlaslearning.ae      # should return the VM's IP
 ```
 
-> Caddy demande son certificat dès le premier boot. Si le DNS ne pointe pas encore ici, la
-> demande échoue **et consomme le quota Let's Encrypt** (5 échecs par heure et par domaine).
-> `deploy.sh` refuse donc de partir sur un DNS incohérent — laisse-le faire.
+> Caddy requests its certificate on first boot. If DNS doesn't point here yet, the
+> request fails **and consumes the Let's Encrypt quota** (5 failures per hour per domain).
+> `deploy.sh` therefore refuses to start on inconsistent DNS — let it do its job.
 
-## 2. La VM — Oracle Cloud, région Émirats
+## 2. The VM — Oracle Cloud, UAE region
 
-`deploy/infra/oci/` provisionne tout (VM + réseau + déploiement) sur l'Always Free d'Oracle
-en région Émirats. Gratuit à vie, et **les données restent dans le Golfe** — ce qui se dit
-en rendez-vous.
+`deploy/infra/oci/` provisions everything (VM + network + deployment) on Oracle's Always Free tier
+in the UAE region. Free forever, and **the data stays in the Gulf** — which is worth saying
+in meetings.
 
-À faire une seule fois, et seulement par toi (identité) :
+To do once, and only by you (identity):
 
-1. **Créer le compte OCI.** ⚠ La *home region* est **irréversible** : choisir
-   `me-abudhabi-1` (UAE Central) ou `me-dubai-1`. L'Always Free n'existe que dans la home
-   region — se tromper, c'est perdre la gratuité aux Émirats.
-2. **Générer une clé API** : Console → Profil → *User settings* → *API Keys* → *Add API
-   Key*. Le bloc de configuration affiché donne `tenancy_ocid`, `user_ocid` et
-   `fingerprint`&nbsp;; la clé privée se télécharge à ce moment-là.
+1. **Create the OCI account.** ⚠ The *home region* is **irreversible**: choose
+   `me-abudhabi-1` (UAE Central) or `me-dubai-1`. Always Free only exists in the home
+   region — get it wrong and you lose the free tier in the UAE.
+2. **Generate an API key**: Console → Profile → *User settings* → *API Keys* → *Add API
+   Key*. The configuration block shown gives `tenancy_ocid`, `user_ocid` and
+   `fingerprint`; the private key is downloaded at that point.
 
-Puis :
+Then:
 
 ```bash
 cd deploy/infra/oci
-cp terraform.tfvars.example terraform.tfvars   # renseigner les OCIDs, deploy_profile="demo"
+cp terraform.tfvars.example terraform.tfvars   # fill in the OCIDs, deploy_profile="demo"
 terraform init && terraform apply
-terraform output next_steps                    # l'IP et l'enregistrement DNS exact
+terraform output next_steps                    # the IP and the exact DNS record
 ```
 
-> **Capacité ARM.** Le shape `VM.Standard.A1.Flex` est parfois saturé aux Émirats
-> (« out of capacity »). C'est le seul aléa réel du free tier : réessayer plus tard, ou
-> viser un autre *availability domain*. Rien à corriger dans la configuration.
+> **ARM capacity.** The `VM.Standard.A1.Flex` shape is sometimes saturated in the UAE
+> ("out of capacity"). It is the only real hazard of the free tier: try again later, or
+> target another *availability domain*. Nothing to fix in the configuration.
 
-### Ou n'importe quelle autre VM
+### Or any other VM
 
-Docker et les ports 80/443 ouverts suffisent. Compter **2 vCPU / 4 Go** (la stack en
-réserve ~2,5 Go).
+Docker and open ports 80/443 are enough. Plan for **2 vCPU / 4 GB** (the stack
+reserves ~2.5 GB).
 
 ```bash
 curl -fsSL https://get.docker.com | sh
 sudo usermod -aG docker $USER && exec su -l $USER
 ```
 
-## 3. Déploiement
+## 3. Deployment
 
 ```bash
 git clone <repo> && cd atlas-learning/demo/deploy
 DEMO_DOMAIN=demo.atlaslearning.ae ./deploy.sh
 ```
 
-Le script génère les secrets manquants, dont un mot de passe **tapable en visio**
-(ex. `Atlas-hK7mqRt2xv` — ni O/0 ni l/1), construit les images et lève la stack. Le semis
-initial — référentiel, 300 items, version arabe, école de démo, 6 semaines d'historique —
-tourne au premier boot en ~40 s, **sans aucun appel réseau**.
+The script generates the missing secrets, including a password **you can type during a video call**
+(e.g. `Atlas-hK7mqRt2xv` — no O/0 or l/1), builds the images and brings up the stack. The initial
+seed — curriculum framework, 300 items, Arabic version, demo school, 6 weeks of history —
+runs on first boot in ~40 s, **without any network call**.
 
 ```bash
-docker compose logs -f backend     # suivre le semis
+docker compose logs -f backend     # follow the seeding
 ```
 
-## 4. Entre deux rendez-vous
+## 4. Between two meetings
 
 ```bash
 cd demo/deploy && ./reset.sh
 ```
 
-Reconstruit l'école — élèves, réponses, mesures, diagnostics — en ~35 s. Le référentiel et
-la banque d'items ne sont pas retouchés : ce sont des invariants, un rendez-vous ne les
-salit pas.
+Rebuilds the school — students, responses, measurements, diagnoses — in ~35 s. The curriculum framework and
+the item bank are not touched: they are invariants, and a meeting doesn't dirty
+them.
 
-## 5. Les comptes
+## 5. The accounts
 
-Même mot de passe pour tous, affiché par `deploy.sh` et conservé dans `.env` sur la VM
-(jamais versionné). Les cinq premiers font le parcours vendu ; les trois suivants existent
-pour qu'aucun écran du produit ne soit inatteignable si la question vient (revue
-2026-09-20 : parent, IT admin et linguiste n'étaient pas semés, et leurs liens magiques
-partent dans le vide sans SMTP).
+Same password for all, displayed by `deploy.sh` and kept in `.env` on the VM
+(never under version control). The first five cover the journey you pitch; the next three exist
+so that no product screen is unreachable if the question comes up (review
+2026-09-20: parent, IT admin and linguist were not seeded, and their magic links
+went nowhere without SMTP).
 
-| Compte | Ce qu'il ouvre |
+| Account | What it opens |
 |---|---|
-| `director@alnoor.demo` | Vue école — étape 1 du parcours |
-| `teacher.c@alnoor.demo` | Grade 4 — C, la classe qui décroche |
-| `teacher.a@alnoor.demo` | Grade 4 — A, le contraste |
+| `director@alnoor.demo` | School view — step 1 of the journey |
+| `teacher.c@alnoor.demo` | Grade 4 — C, the class that is falling behind |
+| `teacher.a@alnoor.demo` | Grade 4 — A, the contrast |
 | `teacher.b@alnoor.demo` | Grade 4 — B |
-| `student049@alnoor.demo` | Session live — étape 5 |
-| `parent@alnoor.demo` | Trajectoire de l'élève vitrine, lecture seule (aucune session possible) |
-| `it.admin@alnoor.demo` | Console IT : checklist, annuaire, sync, audit, export |
-| `linguist@alnoor.demo` | File de validation arabe (back-office staff Atlas) |
+| `student049@alnoor.demo` | Live session — step 5 |
+| `parent@alnoor.demo` | Trajectory of the showcase student, read-only (no session possible) |
+| `it.admin@alnoor.demo` | IT console: checklist, directory, sync, audit, export |
+| `linguist@alnoor.demo` | Arabic validation queue (Atlas staff back office) |
 
-La session dure 4 h (`AUTH_SESSION_TTL_S`) : un rendez-vous ne se termine pas par une
-déconnexion en plein partage d'écran. Dix mots de passe faux en dix minutes bloquent
-l'IP et l'email dix minutes (429) — le mot de passe est partagé, pas public.
+The session lasts 4 h (`AUTH_SESSION_TTL_S`): a meeting doesn't end with a
+logout in the middle of a screen share. Ten wrong passwords in ten minutes block
+the IP and the email for ten minutes (429) — the password is shared, not public.
 
-## Ce que cette stack n'est pas
+## What this stack is not
 
-Elle n'est **pas** destinée à des données d'élèves réelles. `ATLAS_ENV=demo` ouvre la
-connexion par mot de passe partagé&nbsp;; `ATLAS_ENV=prod` la referme (l'endpoint répond
-404), et l'image de production n'embarque pas ce dossier : la route n'y existe pas. Pour un vrai pilote, c'est `deploy/prod/` qu'il faut déployer : SSO Keycloak, TOTP,
-rétention, audit.
+It is **not** meant for real student data. `ATLAS_ENV=demo` enables
+shared-password login; `ATLAS_ENV=prod` disables it (the endpoint returns
+404), and the production image doesn't ship this folder: the route doesn't exist there. For a real pilot, `deploy/prod/` is what you need to deploy: Keycloak SSO, TOTP,
+retention, audit.

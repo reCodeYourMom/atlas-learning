@@ -1,187 +1,187 @@
-# Déploiement prod Atlas — 1 VM (OCI UAE), Docker, auth TOTP (Keycloak)
+# Atlas production deployment — 1 VM (OCI UAE), Docker, TOTP auth (Keycloak)
 
-Stack auto-suffisante : **Caddy** (TLS auto) → **frontend** Next.js + **backend** FastAPI,
-**Keycloak** (login + TOTP via Authy/Google Authenticator), **2 Postgres** (app GCC + Keycloak).
-Auth = OIDC générique sur Keycloak (prouvé : id_token `aud=atlas-web` accepté par le backend).
-Pas besoin de Google Workspace : le tenant + les comptes sont provisionnés au boot.
+Self-contained stack: **Caddy** (automatic TLS) → **frontend** Next.js + **backend** FastAPI,
+**Keycloak** (login + TOTP via Authy/Google Authenticator), **2 Postgres** (GCC app + Keycloak).
+Auth = generic OIDC on Keycloak (proven: id_token `aud=atlas-web` accepted by the backend).
+No Google Workspace needed: the tenant and accounts are provisioned at boot.
 
 ```
 Caddy :443
- ├─ APP_DOMAIN        → frontend:3000   (+ /api/* → backend:8000, préfixe retiré)
- └─ AUTH_DOMAIN       → keycloak:8080   (issuer OIDC)
-app-db (Postgres, données pédagogiques)   kc-db (Postgres Keycloak)
+ ├─ APP_DOMAIN        → frontend:3000   (+ /api/* → backend:8000, prefix stripped)
+ └─ AUTH_DOMAIN       → keycloak:8080   (OIDC issuer)
+app-db (Postgres, learning data)   kc-db (Postgres Keycloak)
 ```
 
 ---
 
-## 0. Prérequis (à faire par toi — identité + domaine)
+## 0. Prerequisites (for you to do — identity + domain)
 
-Deux choses ne peuvent venir que de toi :
+Two things can only come from you:
 
-1. **Compte OCI** (carte bancaire + identité requises à l'inscription, même pour l'Always Free).
-   ⚠️ **Choisis la home region = UAE (`me-dubai-1` ou `me-abudhabi-1`) à la création : elle est
-   IRRÉVERSIBLE, et l'Always Free n'existe que dans la home region.** Mauvais choix = plus de free en EAU.
-2. **Un domaine** (2 sous-domaines : `app.` + `auth.`). Pas encore de domaine ? Démarre en
-   `<IP_VM>.nip.io` (gratuit, résout vers l'IP) le temps d'en acheter un.
+1. **OCI account** (credit card + identity required at sign-up, even for Always Free).
+   ⚠️ **Choose home region = UAE (`me-dubai-1` or `me-abudhabi-1`) when you create it: it is
+   IRREVERSIBLE, and Always Free only exists in the home region.** Wrong choice = no more free tier in the UAE.
+2. **A domain** (2 subdomains: `app.` + `auth.`). No domain yet? Start with
+   `<IP_VM>.nip.io` (free, resolves to the IP) while you buy one.
 
-> 💡 Deux chemins ensuite : **(A) automatisé** via Terraform (`deploy/infra/oci/`, §1bis) qui crée la
-> VM + le réseau + lance le déploiement ; **(B) manuel** (§1→§5). Les deux aboutissent au même résultat.
+> 💡 Two paths from here: **(A) automated** via Terraform (`deploy/infra/oci/`, §1bis), which creates the
+> VM + network + runs the deployment; **(B) manual** (§1→§5). Both lead to the same result.
 
-## 1. VM OCI (région UAE — résidence GCC)
+## 1. OCI VM (UAE region — GCC residency)
 
-- **Compute** Ubuntu 22.04 sur *VM.Standard.A1.Flex* (Ampere, **Always Free**). Plafond free =
-  **2 OCPU / 12 Go total** (réduit depuis ~15 juin 2026, avant 4/24). On dimensionne pile au plafond.
-  Les limites mémoire du compose (≈ 4 Go cumulés) tiennent largement dans 12 Go.
-- ⚠️ **Capacité A1** parfois tendue en EAU : si le provisioning échoue (« out of capacity »), réessaie
-  (autre AD, ou plus tard). C'est le seul aléa réel du free tier.
-- **Security List / NSG** : ouvrir **80** et **443** en entrée (et 22 pour SSH, idéalement restreint à ton IP).
-- Installer Docker + compose :
+- **Compute** Ubuntu 22.04 on *VM.Standard.A1.Flex* (Ampere, **Always Free**). Free cap =
+  **2 OCPU / 12 GB total** (reduced around June 15, 2026; previously 4/24). We size right at the cap.
+  The compose memory limits (≈ 4 GB combined) fit comfortably within 12 GB.
+- ⚠️ **A1 capacity** is sometimes tight in the UAE: if provisioning fails ("out of capacity"), try again
+  (another AD, or later). It is the only real hazard of the free tier.
+- **Security List / NSG**: open **80** and **443** inbound (and 22 for SSH, ideally restricted to your IP).
+- Install Docker + compose:
   ```bash
   curl -fsSL https://get.docker.com | sh
-  sudo usermod -aG docker $USER   # se reconnecter ensuite
+  sudo usermod -aG docker $USER   # log back in afterwards
   ```
 
-## 1bis. Chemin automatisé (Terraform — recommandé)
+## 1bis. Automated path (Terraform — recommended)
 
-Provisionne VM + réseau + déploiement en une fois depuis `deploy/infra/oci/` :
+Provisions VM + network + deployment in one go from `deploy/infra/oci/`:
 
 ```bash
 cd deploy/infra/oci
-cp terraform.tfvars.example terraform.tfvars   # renseigner OCIDs + clé API + domaines
+cp terraform.tfvars.example terraform.tfvars   # fill in OCIDs + API key + domains
 terraform init && terraform apply
 ```
-La clé API OCI se génère dans : **Console OCI → Profil → User settings → API Keys → Add API Key**
-(elle fournit tenancy/user OCID + fingerprint + la clé privée). `terraform output` donne l'IP publique
-et les étapes DNS. Si `repo_url` est renseigné, cloud-init clone et lance `deploy.sh` tout seul.
+Generate the OCI API key in: **OCI Console → Profile → User settings → API Keys → Add API Key**
+(it provides the tenancy/user OCID + fingerprint + the private key). `terraform output` gives the public IP
+and the DNS steps. If `repo_url` is set, cloud-init clones the repo and runs `deploy.sh` on its own.
 
 ## 2. DNS
 
-Deux enregistrements **A** → IP publique de la VM :
+Two **A** records → public IP of the VM:
 ```
-app.tondomaine.com    → <IP_VM>
-auth.tondomaine.com   → <IP_VM>
+app.yourdomain.com    → <IP_VM>
+auth.yourdomain.com   → <IP_VM>
 ```
-(Le TLS est émis automatiquement par Caddy via Let's Encrypt au 1er démarrage.)
+(TLS is issued automatically by Caddy via Let's Encrypt on first start.)
 
-## 3. Déploiement (chemin manuel — une commande)
+## 3. Deployment (manual path — one command)
 
-Copier le dépôt (`atlas-learning/`) sur la VM, puis :
+Copy the repository (`atlas-learning/`) to the VM, then:
 ```bash
 cd atlas-learning/deploy/prod
-APP_DOMAIN=app.tondomaine.com AUTH_DOMAIN=auth.tondomaine.com ./deploy.sh
+APP_DOMAIN=app.yourdomain.com AUTH_DOMAIN=auth.yourdomain.com ./deploy.sh
 ```
 
-`deploy.sh` fait tout, de façon **idempotente** :
-- crée `.env` depuis l'exemple si absent ;
-- **génère les secrets manquants** (`AUTH_SECRET`, mots de passe Postgres, `KC_ADMIN_PASSWORD`,
-  `OIDC_GENERIC_CLIENT_SECRET`) — relancer ne les régénère pas ;
-- **synchronise automatiquement** le secret OIDC entre `.env` et le realm Keycloak (fini le gotcha
-  de l'ancien §4 : plus de copier-coller manuel de `CHANGE_ME_…`). Le realm runtime est généré dans
-  `keycloak/import/` (gitignoré) depuis `keycloak/atlas-realm.template.json` — **aucun secret versionné** ;
-- lance `docker compose up -d --build`.
+`deploy.sh` does everything, **idempotently**:
+- creates `.env` from the example if missing;
+- **generates missing secrets** (`AUTH_SECRET`, Postgres passwords, `KC_ADMIN_PASSWORD`,
+  `OIDC_GENERIC_CLIENT_SECRET`) — re-running does not regenerate them;
+- **automatically syncs** the OIDC secret between `.env` and the Keycloak realm (no more gotcha
+  from the old §4: no more manual copy-pasting of `CHANGE_ME_…`). The runtime realm is generated in
+  `keycloak/import/` (gitignored) from `keycloak/atlas-realm.template.json` — **no secret under version control**;
+- runs `docker compose up -d --build`.
 
 ```bash
-docker compose logs -f backend     # voir migrations + provision (récupère les IDs école/classe/enfant)
+docker compose logs -f backend     # see migrations + provisioning (get the school/class/child IDs)
 ```
-Le backend migre (`alembic upgrade head`) au boot. **`PROVISION_ON_BOOT=0` par défaut** : en prod
-on ne sème jamais la démo. Pour une instance de **démonstration** uniquement, mettre
-`PROVISION_ON_BOOT=1` dans `.env` (crée tenant démo + 4 mouvements, idempotent) puis remettre `0`
-avant d'accueillir de vraies données élèves.
+The backend migrates (`alembic upgrade head`) at boot. **`PROVISION_ON_BOOT=0` by default**: in production
+we never seed the demo. For a **demo** instance only, set
+`PROVISION_ON_BOOT=1` in `.env` (creates the demo tenant + 4 movements, idempotent), then set it back to `0`
+before taking in real student data.
 
-> Secrets gérés par `deploy.sh` : `AUTH_SECRET` (HMAC sessions), `APP_DB_PASSWORD`/`KC_DB_PASSWORD`,
+> Secrets managed by `deploy.sh`: `AUTH_SECRET` (session HMAC), `APP_DB_PASSWORD`/`KC_DB_PASSWORD`,
 > `KC_ADMIN_PASSWORD` (console `https://AUTH_DOMAIN/admin`), `OIDC_GENERIC_CLIENT_SECRET`,
-> `DEMO_ACCOUNTS_PASSWORD` (mdp initial des 3 comptes démo, cf. §6). Tu peux les
-> éditer à la main dans `.env` si tu préfères les fournir toi-même.
+> `DEMO_ACCOUNTS_PASSWORD` (initial password of the 3 demo accounts, see §6). You can
+> edit them by hand in `.env` if you prefer to supply them yourself.
 
-## 6. Comptes & TOTP (Authy / Google Authenticator)
+## 6. Accounts & TOTP (Authy / Google Authenticator)
 
-Le realm crée 3 comptes : `admin@demo.atlas` (admin pédago) · `prof@demo.atlas` (enseignant) ·
-`parent@demo.atlas` (parent). Leur mot de passe initial est **généré par `deploy.sh`**
-(`DEMO_ACCOUNTS_PASSWORD` dans `.env` — jamais versionné, plus de mot de passe public dans le
-repo) et il est **réellement temporaire** : Keycloak force son **remplacement au 1er login**
-(`UPDATE_PASSWORD`), puis l'**enrôlement TOTP** (`CONFIGURE_TOTP`).
+The realm creates 3 accounts: `admin@demo.atlas` (academic admin) · `prof@demo.atlas` (teacher) ·
+`parent@demo.atlas` (parent). Their initial password is **generated by `deploy.sh`**
+(`DEMO_ACCOUNTS_PASSWORD` in `.env` — never under version control, no more public password in the
+repo) and it is **genuinely temporary**: Keycloak forces you to **replace it at first login**
+(`UPDATE_PASSWORD`), then to **enroll TOTP** (`CONFIGURE_TOTP`).
 
-1. Récupère le mot de passe : `grep DEMO_ACCOUNTS_PASSWORD .env` (sur la VM).
-2. Ouvre `https://APP_DOMAIN` → bouton **« Continuer avec Atlas »** → page Keycloak.
-3. Saisis l'email + le mot de passe → Keycloak **impose un nouveau mot de passe**, puis demande
-   de **scanner le QR** avec Authy/Google Authenticator → code à 6 chiffres → session Atlas
-   ouverte, redirigée par rôle.
+1. Get the password: `grep DEMO_ACCOUNTS_PASSWORD .env` (on the VM).
+2. Open `https://APP_DOMAIN` → **"Continue with Atlas"** button → Keycloak page.
+3. Enter the email + password → Keycloak **requires a new password**, then asks you
+   to **scan the QR code** with Authy/Google Authenticator → 6-digit code → Atlas session
+   opened, redirected by role.
 
-Pour ajouter d'autres utilisateurs : console Keycloak (`https://AUTH_DOMAIN/admin`, realm *atlas*) —
-crée l'user **et** l'email correspondant doit exister côté app (provision ou liaison staff).
-**TOTP realm-level** : `CONFIGURE_TOTP` est une *required action* par défaut du realm
-(`defaultAction: true`) — TOUT nouvel utilisateur (dont les vrais comptes du pilote créés via la
-console) devra enrôler un TOTP à son 1er login, pas seulement les 3 comptes démo.
+To add more users: Keycloak console (`https://AUTH_DOMAIN/admin`, realm *atlas*) —
+create the user **and** the matching email must exist on the app side (provisioning or staff link).
+**Realm-level TOTP**: `CONFIGURE_TOTP` is a default *required action* of the realm
+(`defaultAction: true`) — EVERY new user (including real pilot accounts created via the
+console) will have to enroll TOTP at first login, not just the 3 demo accounts.
 
-## 7. Vérification
+## 7. Verification
 
 ```bash
 API_BASE=https://APP_DOMAIN/api ./verify_deploy.sh
 ```
-Puis le parcours produit, par rôle (les IDs viennent des logs de provision, §5 —
-nécessite une instance de démo avec `PROVISION_ON_BOOT=1`, cf. §3) :
+Then walk through the product journey, by role (the IDs come from the provisioning logs, §5 —
+requires a demo instance with `PROVISION_ON_BOOT=1`, see §3):
 
-| Mouvement | Écran |
+| Movement | Screen |
 |---|---|
-| M01 digest hebdo | `prof@` → `/teacher/<classroom>` (bannière « Cette semaine » + lacune émergente) |
-| M01 action 10 min | `parent@` → `/parent/<child>` (carte maison, sans score) + bloc anti-compulsion |
-| M02 console arabe | `linguist@` → `/linguist` (file de validation AR : corriger → valider). L'admin d'école ne lit que la couverture (`GET /admin/arabic/coverage`) : proposer/valider l'arabe est un acte de staff Atlas, jamais d'un client. |
-| M03 surfaces preuve | `admin@` → `/admin/<school>/report` (avant 33 % → après 67 %) |
-| M04 tuteur causal | `prof@` → fiche élève → « Pourquoi cet exercice ? » |
+| M01 weekly digest | `prof@` → `/teacher/<classroom>` ("This week" banner + emerging gap) |
+| M01 10-min action | `parent@` → `/parent/<child>` (home card, no score) + anti-compulsion block |
+| M02 Arabic console | `linguist@` → `/linguist` (AR validation queue: correct → validate). The school admin can only read coverage (`GET /admin/arabic/coverage`): proposing/validating Arabic is an Atlas staff action, never a client one. |
+| M03 evidence surfaces | `admin@` → `/admin/<school>/report` (before 33% → after 67%) |
+| M04 causal tutor | `prof@` → student profile → "Why this exercise?" |
 
-## 8. Exploitation
+## 8. Operations
 
-- **Sauvegardes (off-box)** : `./backup.sh` dumpe les **2 bases** (app + Keycloak), gzip, rotation
-  locale (`BACKUP_KEEP`, défaut 14). Pour copier hors-VM, exporte `BACKUP_OS_BUCKET` (+
-  `BACKUP_OS_NAMESPACE`) → upload vers **OCI Object Storage via instance principal** (aucune clé sur
-  le disque). Planifie avec `backup.cron` (quotidien 02:30). Restauration : `./restore.sh app|keycloak`.
-  > ⚠️ Le free tier = **DB auto-gérée** : sans cette sauvegarde off-box, une perte de VM = perte des
-  > données élèves. C'est le seul vrai risque « pérenne » à couvrir avant un pilote réel.
-- **Purge de rétention (PDPL)** : `scripts/purge_retention.py` supprime durement les élèves
-  soft-deleted depuis plus de `RETENTION_DAYS` (défaut 30) + les jti de liens magiques expirés.
-  **Dry-run par défaut** ; purge réelle via `--execute` ; chaque purge journalisée dans AuditLog.
-  Planifie avec `retention.cron` (quotidien 03:10) — à installer **à côté de `backup.cron`**.
-- **Quarantaine des items dérivants** : `scripts/run_quarantine.py` (dry-run par défaut,
-  `--execute`, réversible via review.promote). Planifie avec `quarantine.cron` (quotidien 03:40).
-- **Installation des 3 crons** (`backup.cron` + `retention.cron` + `quarantine.cron`) :
-  `crontab -e` sur la VM et coller les lignes de chaque fichier (adapter le chemin du bundle).
-- **Logs** : `docker compose logs -f <service>`.
-- **Mise à jour** : `git pull && ./deploy.sh`.
-- **Sync nocturne rostering** (si Google branché plus tard) : cron `scripts/roster_sync.py` (modèle : `roster_sync.cron`, cf. Runbook §6).
+- **Backups (off-box)**: `./backup.sh` dumps the **2 databases** (app + Keycloak), gzips them, with local
+  rotation (`BACKUP_KEEP`, default 14). To copy off the VM, export `BACKUP_OS_BUCKET` (+
+  `BACKUP_OS_NAMESPACE`) → upload to **OCI Object Storage via instance principal** (no key on
+  disk). Schedule with `backup.cron` (daily 02:30). Restore: `./restore.sh app|keycloak`.
+  > ⚠️ Free tier = **self-managed DB**: without this off-box backup, losing the VM = losing
+  > student data. It is the only real "long-term" risk to cover before a real pilot.
+- **Retention purge (PDPL)**: `scripts/purge_retention.py` hard-deletes students
+  soft-deleted more than `RETENTION_DAYS` ago (default 30) + expired magic-link jtis.
+  **Dry-run by default**; actual purge via `--execute`; every purge is logged in AuditLog.
+  Schedule with `retention.cron` (daily 03:10) — to be installed **alongside `backup.cron`**.
+- **Quarantine of drifting items**: `scripts/run_quarantine.py` (dry-run by default,
+  `--execute`, reversible via review.promote). Schedule with `quarantine.cron` (daily 03:40).
+- **Installing the 3 crons** (`backup.cron` + `retention.cron` + `quarantine.cron`):
+  `crontab -e` on the VM and paste the lines from each file (adjust the bundle path).
+- **Logs**: `docker compose logs -f <service>`.
+- **Update**: `git pull && ./deploy.sh`.
+- **Nightly rostering sync** (if Google is connected later): cron `scripts/roster_sync.py` (template: `roster_sync.cron`, see Runbook §6).
 
 ## 9. Gotchas
 
-- **Keycloak derrière proxy** : `KC_HOSTNAME=https://AUTH_DOMAIN` + `KC_PROXY_HEADERS=xforwarded`
-  (déjà posés). Si boucle de redirection https, vérifier que Caddy transmet `X-Forwarded-Proto`.
-- **GROQ_API_KEY** vide = OK (démo) ; requis seulement pour *générer/traduire* des items (console arabe « Proposer »).
-- **POSTMARK_TOKEN** vide = aucun email (liens magiques parents non envoyés) ; brancher Postmark/Resend pour la prod réelle.
-- **Données réelles** : `PROVISION_ON_BOOT=0` est le défaut — la démo n'est injectée que si tu
-  passes explicitement à `1` (cf. §3), et il faut remettre `0` ensuite.
-- **Compte smoke `test@demo.atlas`** : **retiré du realm prod** (revue sécu 2026-07-07 — mdp connu,
-  sans TOTP, avec ROPC = contournement du SSO). Il ne vit plus que dans le realm de dérisquage local
-  (`keycloak/derisk/atlas-realm.derisk.json`, importé uniquement par `docker-compose.keycloak.yml`).
-  Ne le réintroduis jamais dans `atlas-realm.template.json`.
-- **Client OIDC prod** : `directAccessGrantsEnabled=false` (pas de password grant) et
-  `redirectUris`/`webOrigins` **explicites**, dérivés d'`APP_DOMAIN` par `deploy.sh` (plus de wildcard).
-- **Realm** : le secret OIDC n'est plus dans `keycloak/atlas-realm.json` (renommé en
-  `atlas-realm.template.json`). Ne réintroduis pas de secret en clair dans un fichier versionné ;
-  `deploy.sh` génère `keycloak/import/` (gitignoré) à chaque déploiement.
-- **Harnais de dérisquage** (`docker-compose.keycloak.yml`) : Keycloak en mode `start` (plus de
-  `start-dev`) et credentials admin **obligatoires** via `KC_ADMIN_USER`/`KC_ADMIN_PASSWORD`/
-  `KC_DB_PASSWORD` — le compose échoue explicitement s'ils manquent (fini `admin/admin`).
+- **Keycloak behind a proxy**: `KC_HOSTNAME=https://AUTH_DOMAIN` + `KC_PROXY_HEADERS=xforwarded`
+  (already set). If you get an https redirect loop, check that Caddy forwards `X-Forwarded-Proto`.
+- **GROQ_API_KEY** empty = OK (demo); only required to *generate/translate* items (Arabic console "Propose").
+- **POSTMARK_TOKEN** empty = no email (parent magic links not sent); connect Postmark/Resend for real production.
+- **Real data**: `PROVISION_ON_BOOT=0` is the default — the demo is only injected if you
+  explicitly switch to `1` (see §3), and you must set it back to `0` afterwards.
+- **Smoke account `test@demo.atlas`**: **removed from the prod realm** (security review 2026-07-07 — known password,
+  no TOTP, with ROPC = SSO bypass). It now only lives in the local de-risking realm
+  (`keycloak/derisk/atlas-realm.derisk.json`, imported only by `docker-compose.keycloak.yml`).
+  Never reintroduce it into `atlas-realm.template.json`.
+- **Prod OIDC client**: `directAccessGrantsEnabled=false` (no password grant) and
+  **explicit** `redirectUris`/`webOrigins`, derived from `APP_DOMAIN` by `deploy.sh` (no more wildcard).
+- **Realm**: the OIDC secret is no longer in `keycloak/atlas-realm.json` (renamed to
+  `atlas-realm.template.json`). Do not reintroduce a plaintext secret into a versioned file;
+  `deploy.sh` generates `keycloak/import/` (gitignored) on every deployment.
+- **De-risking harness** (`docker-compose.keycloak.yml`): Keycloak in `start` mode (no more
+  `start-dev`) and admin credentials **required** via `KC_ADMIN_USER`/`KC_ADMIN_PASSWORD`/
+  `KC_DB_PASSWORD` — compose fails explicitly if they are missing (no more `admin/admin`).
 
-## 10. Prérequis pilote (sécurité / conformité — à faire AVANT de vraies données élèves)
+## 10. Pilot prerequisites (security / compliance — to do BEFORE any real student data)
 
-1. **Chiffrement at-rest avec CMK (OCI Vault)** : aujourd'hui les emails (parents/staff) sont
-   stockés **en clair** en base. Mitigation infra à activer côté OCI : créer un Vault + une
-   *Customer-Managed Key*, puis chiffrer les volumes block/boot de la VM avec cette CMK
-   (Console OCI → Block Storage → volume → *Assign* la clé du Vault). Sans ça, un snapshot de
-   disque expose les emails.
-2. **Rotation de la clé Groq** : la clé actuelle vit dans le `.env` **local** de dev (jamais
-   commitée, mais active). La **rotater** (console Groq → révoquer + regénérer) avant le pilote,
-   et ne poser la nouvelle que dans le `.env` de la VM.
-3. **Rétention des données mineurs** : la purge automatisée est **livrée**
-   (`scripts/purge_retention.py` : dry-run par défaut, `--execute` pour purger, fenêtre
-   `RETENTION_DAYS` — défaut 30 jours, journalisation AuditLog). **À brancher en cron avant le
-   pilote** : installer `retention.cron` (cf. §8) et aligner `RETENTION_DAYS` sur la durée de
-   rétention promise aux écoles.
+1. **At-rest encryption with CMK (OCI Vault)**: today, emails (parents/staff) are
+   stored **in plaintext** in the database. Infra mitigation to enable on the OCI side: create a Vault + a
+   *Customer-Managed Key*, then encrypt the VM's block/boot volumes with that CMK
+   (OCI Console → Block Storage → volume → *Assign* the Vault key). Without it, a disk
+   snapshot exposes the emails.
+2. **Groq key rotation**: the current key lives in the **local** dev `.env` (never
+   committed, but active). **Rotate** it (Groq console → revoke + regenerate) before the pilot,
+   and only put the new one in the VM's `.env`.
+3. **Retention of minors' data**: the automated purge is **shipped**
+   (`scripts/purge_retention.py`: dry-run by default, `--execute` to purge, window
+   `RETENTION_DAYS` — default 30 days, AuditLog logging). **To be wired into cron before the
+   pilot**: install `retention.cron` (see §8) and align `RETENTION_DAYS` with the retention
+   period promised to schools.
